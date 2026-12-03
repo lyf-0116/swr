@@ -5,7 +5,8 @@ import {
   isUndefined,
   UNDEFINED,
   mergeObjects,
-  isPromiseLike
+  isPromiseLike,
+  noop
 } from './shared'
 import { SWRGlobalState } from './global-state'
 import { getTimestamp } from './timestamp'
@@ -121,99 +122,142 @@ export async function internalMutate<Data>(
       return startRevalidate()
     }
 
+    // Reuse the in-flight mutation for this key. Calls made while a write is
+    // pending must share its result instead of starting another write and
+    // overwriting the timestamp that the original call is tracking.
+    const runningMutation = MUTATION[key]
+    if (runningMutation && runningMutation[1] === 0 && runningMutation[2]) {
+      // The data of this call is ignored, but if it's a promise it might still
+      // reject. Attach a handler so it doesn't become an unhandled rejection.
+      if (_data && isPromiseLike(_data)) {
+        Promise.resolve(_data).catch(noop)
+      }
+      return runningMutation[2] as Promise<Data | undefined>
+    }
+
     let data: any = _data
     let error: unknown
     let isError = false
 
-    // Update global timestamps.
+    // Update global timestamps. The start timestamp is shared by every call
+    // that joins this mutation, and must not be overwritten by a later call.
     const beforeMutationTs = getTimestamp()
-    MUTATION[key] = [beforeMutationTs, 0]
-
-    const hasOptimisticData = !isUndefined(optimisticData)
-    const state = get()
-
-    // `displayedData` is the current value on screen. It could be the optimistic value
-    // that is going to be overridden by a `committedData`, or get reverted back.
-    // `committedData` is the validated value that comes from a fetch or mutation.
-    const displayedData = state.data
-    const currentData = state._c
-    const committedData = isUndefined(currentData) ? displayedData : currentData
-
-    // Do optimistic data update.
-    if (hasOptimisticData) {
-      optimisticData = isFunction(optimisticData)
-        ? optimisticData(committedData, displayedData)
-        : optimisticData
-
-      // When we set optimistic data, backup the current committedData data in `_c`.
-      set({ data: optimisticData, _c: committedData })
-    }
-
-    if (isFunction(data)) {
-      // `data` is a function, call it passing current cache value.
-      try {
-        data = (data as MutatorCallback<Data>)(committedData)
-      } catch (err) {
-        // If it throws an error synchronously, we shouldn't update the cache.
-        error = err
-        isError = true
-      }
-    }
-
-    // `data` is a promise/thenable, resolve the final data first.
-    if (data && isPromiseLike(data)) {
-      // This means that the mutation is async, we need to check timestamps to
-      // avoid race conditions.
-      data = await (data as Promise<Data>).catch(err => {
-        error = err
-        isError = true
-      })
-
-      // Check if other mutations have occurred since we've started this mutation.
-      // If there's a race we don't update cache or broadcast the change,
-      // just return the data.
-      if (beforeMutationTs !== MUTATION[key][0]) {
-        if (isError) throw error
-        return data
-      } else if (isError && hasOptimisticData && rollbackOnError(error)) {
-        // Rollback. Always populate the cache in this case but without
-        // transforming the data.
-        populateCache = true
-
-        // Reset data to be the latest committed data, and clear the `_c` value.
-        set({ data: committedData, _c: UNDEFINED })
-      }
-    }
-
-    // If we should write back the cache after request.
-    if (populateCache) {
-      if (!isError) {
-        // Transform the result into data.
-        if (isFunction(populateCache)) {
-          const populateCachedData = populateCache(data, committedData)
-          set({ data: populateCachedData, error: UNDEFINED, _c: UNDEFINED })
-        } else {
-          // Only update cached data and reset the error if there's no error. Data can be `undefined` here.
-          set({ data, error: UNDEFINED, _c: UNDEFINED })
-        }
-      }
-    }
-
-    // Reset the timestamp to mark the mutation has ended.
-    MUTATION[key][1] = getTimestamp()
-
-    // Update existing SWR Hooks' internal states:
-    Promise.resolve(startRevalidate()).then(() => {
-      // The mutation and revalidation are ended, we can clear it since the data is
-      // not an optimistic value anymore.
-      set({ _c: UNDEFINED })
+    let resolveMutation!: (data: Data | undefined) => void
+    let rejectMutation!: (error: unknown) => void
+    const mutationPromise = new Promise<Data | undefined>((resolve, reject) => {
+      resolveMutation = resolve
+      rejectMutation = reject
     })
+    // The leader's caller uses its own promise. Make sure a rejected shared
+    // promise is still handled when no other call joined this mutation.
+    mutationPromise.catch(noop)
+    MUTATION[key] = [beforeMutationTs, 0, mutationPromise]
 
-    // Throw error or return data
-    if (isError) {
-      if (throwOnError) throw error
-      return
+    try {
+      const result = await (async () => {
+        const hasOptimisticData = !isUndefined(optimisticData)
+        const state = get()
+
+        // `displayedData` is the current value on screen. It could be the optimistic value
+        // that is going to be overridden by a `committedData`, or get reverted back.
+        // `committedData` is the validated value that comes from a fetch or mutation.
+        const displayedData = state.data
+        const currentData = state._c
+        const committedData = isUndefined(currentData)
+          ? displayedData
+          : currentData
+
+        // Do optimistic data update.
+        if (hasOptimisticData) {
+          optimisticData = isFunction(optimisticData)
+            ? optimisticData(committedData, displayedData)
+            : optimisticData
+
+          // When we set optimistic data, backup the current committedData data in `_c`.
+          set({ data: optimisticData, _c: committedData })
+        }
+
+        if (isFunction(data)) {
+          // `data` is a function, call it passing current cache value.
+          try {
+            data = (data as MutatorCallback<Data>)(committedData)
+          } catch (err) {
+            // If it throws an error synchronously, we shouldn't update the cache.
+            error = err
+            isError = true
+          }
+        }
+
+        // `data` is a promise/thenable, resolve the final data first.
+        if (data && isPromiseLike(data)) {
+          // This means that the mutation is async, we need to check timestamps to
+          // avoid race conditions.
+          data = await (data as Promise<Data>).catch(err => {
+            error = err
+            isError = true
+          })
+
+          // Check if other mutations have occurred since we've started this mutation.
+          // If there's a race we don't update cache or broadcast the change,
+          // just return the data.
+          if (beforeMutationTs !== MUTATION[key][0]) {
+            if (isError) throw error
+            return data
+          } else if (isError && hasOptimisticData && rollbackOnError(error)) {
+            // Rollback. Always populate the cache in this case but without
+            // transforming the data.
+            populateCache = true
+
+            // Reset data to be the latest committed data, and clear the `_c` value.
+            set({ data: committedData, _c: UNDEFINED })
+          }
+        }
+
+        // If we should write back the cache after request.
+        if (populateCache) {
+          if (!isError) {
+            // Transform the result into data.
+            if (isFunction(populateCache)) {
+              const populateCachedData = populateCache(data, committedData)
+              set({
+                data: populateCachedData,
+                error: UNDEFINED,
+                _c: UNDEFINED
+              })
+            } else {
+              // Only update cached data and reset the error if there's no error. Data can be `undefined` here.
+              set({ data, error: UNDEFINED, _c: UNDEFINED })
+            }
+          }
+        }
+
+        // Reset the timestamp to mark the mutation has ended.
+        MUTATION[key][1] = getTimestamp()
+
+        // Update existing SWR Hooks' internal states:
+        Promise.resolve(startRevalidate()).then(() => {
+          // The mutation and revalidation are ended, we can clear it since the data is
+          // not an optimistic value anymore.
+          set({ _c: UNDEFINED })
+        })
+
+        // Throw error or return data
+        if (isError) {
+          if (throwOnError) throw error
+          return
+        }
+        return data
+      })()
+      resolveMutation(result)
+      return result
+    } catch (err) {
+      // If this mutation still owns the key, mark it as finished so later
+      // calls can start a new write instead of joining this rejected one.
+      if (MUTATION[key] && MUTATION[key][0] === beforeMutationTs) {
+        MUTATION[key][1] = getTimestamp()
+      }
+      rejectMutation(err)
+      throw err
     }
-    return data
   }
 }

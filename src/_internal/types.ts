@@ -12,8 +12,8 @@ import type * as revalidateEvents from './events'
 export type GlobalState = [
   /** Event revalidators: Maps cache keys to arrays of revalidation callbacks */
   Record<string, RevalidateCallback[]>,
-  /** Mutation timestamps: Maps cache keys to [start_timestamp, end_timestamp] tuples */
-  Record<string, [number, number]>,
+  /** Mutation timestamps: Maps cache keys to [start_timestamp, end_timestamp, in-flight mutation] tuples */
+  Record<string, [number, number, Promise<any>?]>,
   /** Fetch cache: Maps cache keys to [data, timestamp] tuples */
   Record<string, [any, number]>,
   /** Preload cache: Maps cache keys to fetcher responses */
